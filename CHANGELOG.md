@@ -26,6 +26,25 @@ changes hot-reload.
 - Why History showed two "Arm failed" lines for one failure is not known: the
   driver sends one.
 
+Also in v66, from the field notes of homebridge-pima-force (same JSON
+interface, observed on live panels):
+
+- **The panel's refusal is readable.** The panel refuses with Hebrew text in
+  Windows-1255 (e.g. "סגור/בטל אזורים!", close/bypass zones), which reached the
+  log and the status line as raw bytes. NAK reasons are now decoded, and the
+  arm-failed line shows the panel's own words (`panel says: ...`) when there is
+  no zone to name.
+- **Zones in alarm are known after a reload.** The zone-status read's Alarmed
+  bit was only logged; it is now kept, so a leak or smoke zone in alarm is
+  named on the arm-failed line even if the alarm happened before the reload.
+- **No false "Disarm failed".** The panel refuses to disarm a partition that is
+  already disarmed ("all partitions are disarmed"). The driver now asks the
+  panel after a refused disarm and reports a failure only if it is not
+  disarmed. The decision is made from the state, not from the text.
+- **Home-X/Shabbat event (441) with qualifier 1 is no longer taken as a
+  disarm.** Only qualifier 3 (arm) is documented; for anything else the
+  driver asks the panel.
+
 ---
 
 ## v64 — arm failures name the zone in alarm, and say why

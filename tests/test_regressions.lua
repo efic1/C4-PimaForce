@@ -2950,6 +2950,67 @@ test('an arm still disarmed after the extra questions is reported failed, once (
   assert(PartitionStatusFor(1).base == 'Disarmed')
 end)
 
+test('a zone the status read reports Alarmed is named when an arm fails, even after a reload (v66)', function()
+  freshDriver({ ['Zones Config'] = '31,Pantry Leak,leak,1' })
+  local h = connectPanel()
+  ApplyZoneStatusResponse({ '06001F' })      -- zone 31 (0x1F): Armed + Alarmed (bits 10, 9)
+  local named = OpenZonesForPartition(1)
+  assert(named[1] == 'Pantry Leak', 'alarmed zone not known: ' .. table.concat(named, ','))
+  ApplyZoneStatusResponse({})                -- clear: no longer listed
+  ApplyZoneStatusResponse({ '04001F' })      -- armed (24h) but not alarmed
+  assert(#OpenZonesForPartition(1) == 0, 'a 24-hour zone that is merely armed is not "in alarm"')
+end)
+
+test('the panel\'s Hebrew refusal (Windows-1255) reaches the status line as readable text (v66)', function()
+  freshDriver()
+  local h = connectPanel()
+  ArmPartition(1, 'away')
+  -- "סגור/בטל אזורים!" in Windows-1255
+  local cp = string.char(0xF1,0xE2,0xE5,0xF8) .. '/' .. string.char(0xE1,0xE8,0xEC) .. ' ' ..
+    string.char(0xE0,0xE6,0xE5,0xF8,0xE9,0xED) .. '!'
+  calls.SendToProxy = {}
+  nakLastOperation(h, cp)
+  local line = tostring(lastDisplayText(5002))
+  local utf8 = string.char(0xD7,0xA1,0xD7,0x92,0xD7,0x95,0xD7,0xA8)   -- סגור
+  assert(line:find(utf8, 1, true), 'Hebrew reason not decoded: ' .. line)
+  assert(ValidXmlText(line) == line, 'invalid bytes on the status line')
+end)
+
+local function ackDisarmNak(h, reason, systemKey)
+  calls.SendToProxy = {}
+  DisarmPartition(1)
+  nakLastOperation(h, reason)
+  answerSyncQueries(h, systemKey)
+end
+
+test('a refused disarm of a partition that is already disarmed is not reported as failed (v66)', function()
+  freshDriver()
+  local h = connectPanel()
+  SetPartitionState(1, 'Disarmed')
+  ackDisarmNak(h, 'all disarmed', 2)
+  assert(#proxyCalls(5002, 'DISARM_FAILED') == 0, 'false Disarm failed')
+end)
+
+test('a refused disarm while the panel is still armed is reported (v66)', function()
+  freshDriver()
+  local h = connectPanel()
+  SetPartitionState(1, 'Armed Away (Full Arm)')
+  ackDisarmNak(h, 'Wrong User Code', 3)
+  assert(#proxyCalls(5002, 'DISARM_FAILED') == 1, 'a real disarm failure must be reported')
+end)
+
+test('a Home-X event with qualifier 1 is not applied as a disarm (v66)', function()
+  freshDriver()
+  local h = connectPanel()
+  SetPartitionState(1, 'Armed Stay (Home1)')
+  calls.ServerSend = {}
+  OnServerDataIn(h, '{"frame_type":"event","counter":901,"account":"1234","type":441,"qualifier":1,"zone":0,"partition":1}',
+    '10.0.0.50', 5555)
+  assert(PartitionStatusFor(1).base == 'Armed Stay (Home1)', 'applied as a disarm without asking')
+  answerSyncQueries(h, 4)
+  assert(PartitionStatusFor(1).base:find('^Armed'), 'the panel\'s answer stands')
+end)
+
 test('a successful sync records the raw system key it acted on', function()
   freshDriver()
   local h = connectPanel(1, true)

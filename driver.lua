@@ -452,6 +452,22 @@ end
 -- Encoding" and "Reverse Zone/User Names" properties. Safe to call on
 -- already-ASCII text (Windows-1255 and UTF-8 both agree with ASCII below
 -- 0x80), and safe to call with nil.
+-- A NAK reason as readable text. The panel writes its operational refusals
+-- in Hebrew in Windows-1255 (as it does names), which went into the log and
+-- the status line as raw bytes. Valid UTF-8 / ASCII is kept as is (v66).
+function NakText(raw)
+  local s = tostring(raw or '')
+  if s == '' then return 'unknown' end
+  if not s:find('[\128-\255]') then return s end
+  if ValidXmlText(s) == s then return s end
+  local cps = {}
+  for i = 1, #s do
+    local b = s:byte(i)
+    cps[#cps + 1] = Utf8EncodeCodepoint((b < 0x80) and b or (WIN1255_HIGH[b] or 0xFFFD))
+  end
+  return table.concat(cps)
+end
+
 function DecodePanelText(str)
   if str == nil or str == '' then return str end
   local encoding = Properties and Properties['Zone/User Name Encoding'] or 'Windows-1255'
@@ -2471,8 +2487,7 @@ function HandleInboundFrame(handle, frame)
   -- An ACK or NAK may answer an OPERATION that was sent directly (not queued).
   local replyCounter = tonumber(frame.counter)
   if frame.frame_type == 'NAK' and replyCounter then
-    local reason = JSON.scalar(frame.DATA or frame.data)
-    if reason == '' then reason = 'unknown' end
+    local reason = NakText(JSON.scalar(frame.DATA or frame.data))
     if ResolvePendingOperation(replyCounter, reason) then
       SetProp('Last NAK Reason', reason)
       return
@@ -2485,7 +2500,7 @@ function HandleInboundFrame(handle, frame)
   if InFlight and frame.frame_type == 'NAK' then
     local counter = tonumber(frame.counter)
     if counter ~= nil and counter ~= 0 and counter == InFlight.counter then
-      local reason = JSON.scalar(frame.DATA or frame.data)
+      local reason = NakText(JSON.scalar(frame.DATA or frame.data))
       if reason == '' then reason = 'unknown' end
       SetProp('Last NAK Reason', reason)
       local cb = InFlight.onResult
@@ -2519,7 +2534,7 @@ function HandleInboundFrame(handle, frame)
 
   -- Not claimed by an in-flight request -- a spontaneous frame from the panel.
   if frame.frame_type == 'NAK' then
-    local reason = JSON.scalar(frame.DATA or frame.data)
+    local reason = NakText(JSON.scalar(frame.DATA or frame.data))
     if reason == '' then reason = 'unknown' end
     SetProp('Last NAK Reason', reason)
     return
@@ -3035,13 +3050,36 @@ function VerifyDisarm(partitionId)
   })
 end
 
+-- A disarm the panel refused or did not answer. The panel refuses a disarm
+-- of a partition that is already disarmed ("all partitions are disarmed",
+-- in Hebrew, undocumented), and reporting that as "Disarm failed" told the
+-- user their house might still be armed. Decide from the panel's state, not
+-- from the text (v66): ask, and report a failure only if it is not disarmed.
+function DisarmRefused(partitionId, err)
+  QueryPartitionArmState(partitionId, {
+    fireEvents = false,
+    onSettle = function(state)
+      if state == 'Disarmed' then
+        LogInfo('Partition ' .. partitionId .. ': disarm refused (' .. tostring(err) ..
+          ') but the panel reports it disarmed -- nothing to do')
+        SetProp('Last Command Result', 'Disarm partition ' .. partitionId ..
+          ': already disarmed')
+      else
+        LogError('Disarm partition ' .. partitionId .. ' failed: ' .. tostring(err) ..
+          ' (panel reports ' .. tostring(state or 'no answer') .. ')')
+        SetProp('Last Command Result', 'Disarm partition ' .. partitionId ..
+          ' FAILED: ' .. tostring(err))
+        NotifyProxyDisarmFailed(partitionId)
+      end
+    end,
+  })
+end
+
 function DisarmPartition(partitionId)
   ClearArmFailed(partitionId)
   SendOperation(partitionId, OPTYPE_DISARM, 0, nil, function(frame, err)
     if err then
-      LogError('Disarm partition ' .. partitionId .. ' failed: ' .. tostring(err))
-      SetProp('Last Command Result', 'Disarm partition ' .. partitionId .. ' FAILED: ' .. tostring(err))
-      NotifyProxyDisarmFailed(partitionId)
+      DisarmRefused(partitionId, err)
     else
       Dbg('Disarm partition ' .. partitionId .. ' ACKed')
       SetProp('Last Command Result', 'Disarm partition ' .. partitionId .. ' accepted by panel')
@@ -3072,7 +3110,7 @@ function DisarmAllPartitions()
     if err then
       LogError('Disarm All failed: ' .. tostring(err))
       SetProp('Last Command Result', 'Disarm All FAILED: ' .. tostring(err))
-      for pid in pairs(Partitions) do NotifyProxyDisarmFailed(pid) end
+      for pid in pairs(Partitions) do DisarmRefused(pid, err) end
     else
       Dbg('Disarm All ACKed')
       for pid in pairs(Partitions) do VerifyDisarm(pid) end
@@ -4528,7 +4566,9 @@ function ArmFailShort(err)
   end
   if e:find('no user code', 1, true) then return 'no user code in driver' end
   if e:find('no verified panel', 1, true) then return 'panel not connected' end
-  return 'refused by panel (' .. e .. ')'
+  -- The panel's own words (e.g. "close/bypass zones!" in Hebrew). Shown as
+  -- given, not classified: the strings are undocumented and localised.
+  return 'panel says: ' .. e
 end
 
 function ClearArmFailed(partitionId)
@@ -5502,6 +5542,10 @@ function ApplyZoneStatusResponse(params)
         if st.open ~= isOpen or st.bypassed ~= isBypassed then
           NotifyProxyZoneState(zone, isOpen, isBypassed)
         end
+        -- Kept, not just logged (v66): after a reload this is the only way to
+        -- know a 24-hour zone (leak, smoke) is in alarm, which is why the
+        -- panel refuses to arm -- and what an arm-failed message must name.
+        st.alarm = zoneStatusBit(status, ZONE_STATUS_BIT_ALARMED) or nil
         -- Flags this driver does not model on the proxy yet -- surfaced so
         -- they are never silently dropped just because nothing reads them.
         local name = tostring(Zones[zone].name)
@@ -6708,6 +6752,10 @@ function DispatchEvent(frame)
       if qualifier == QUALIFIER_RESTORE then
         -- Became armed. Learn the specific mode via a follow-up query.
         QueryArmModeAndFire(pid)
+      elseif etype == EV_HOMEX_ARM then
+        -- 441 is documented as an arm (qualifier 3) only; a qualifier 1 is
+        -- not a documented disarm, so ask rather than apply one (v66).
+        CheckPartitionStatesWithPanel('Home-X event, qualifier ' .. tostring(qualifier))
       elseif qualifier == QUALIFIER_NEW then
         LogInfo('Partition ' .. pid .. ' disarmed (reported by panel)')
         SetPartitionState(pid, 'Disarmed')
