@@ -101,7 +101,7 @@ local QUALIFIER_RESTORE = 3  -- restore / arm
 -- build handed to an installer. Logged at startup so the log itself proves
 -- which build Director actually loaded -- otherwise "my change had no
 -- effect" and "Composer never installed my change" look identical.
-local DRIVER_VERSION = 64
+local DRIVER_VERSION = 66
 
 local MAX_DATA_WRITE_BYTES = 250
 -- Partitions with a dedicated Control4 surface (state property, named events,
@@ -4137,6 +4137,12 @@ function TickExitDelay(partitionId)
   PublishPartitionState(partitionId)
 end
 
+-- How long after the countdown the panel gets to finish arming before
+-- "Arm failed" is declared: EXIT_CONFIRM_ATTEMPTS more questions,
+-- EXIT_CONFIRM_INTERVAL_S apart (v66).
+EXIT_CONFIRM_ATTEMPTS = 3
+EXIT_CONFIRM_INTERVAL_S = 5
+
 function EndExitDelay(partitionId)
   local st = PartitionStatusFor(partitionId)
   local e = st.exit
@@ -4161,6 +4167,26 @@ function EndExitDelay(partitionId)
       if PartitionStatusFor(partitionId).exit ~= e then
         Dbg('Partition ' .. partitionId .. ': ignoring the answer for an earlier exit delay')
         return false
+      end
+      if state == 'Disarmed' and (e.confirmTries or 0) < EXIT_CONFIRM_ATTEMPTS then
+        -- The panel finishes arming a moment after our countdown, which only
+        -- counts the configured exit time from the ACK. In the field the
+        -- driver said "Arm failed" (twice in History) and the panel reported
+        -- Armed Stay in the same minute. A "disarmed" this close to the end
+        -- of the delay is not an answer yet: keep the countdown at 0 and ask
+        -- again (v66). An arm event in the meantime settles it.
+        e.confirmTries = (e.confirmTries or 0) + 1
+        local tid = C4:AddTimer(EXIT_CONFIRM_INTERVAL_S, 'SECONDS')
+        if tid then
+          e.timerId = tid
+          ExitDelayTimers[tid] = partitionId
+          LogInfo('Partition ' .. partitionId .. ': exit delay over but the panel still ' ..
+            'says Disarmed; asking again in ' .. EXIT_CONFIRM_INTERVAL_S .. 's (' ..
+            e.confirmTries .. ' of ' .. EXIT_CONFIRM_ATTEMPTS .. ')')
+          PublishPartitionState(partitionId)
+          return false
+        end
+        -- No timer: fall through and decide now.
       end
       CancelExitDelay(partitionId)
       -- Pick up an exit time changed at the panel, for the NEXT arm. Done

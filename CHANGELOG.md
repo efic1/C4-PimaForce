@@ -10,6 +10,24 @@ changes hot-reload.
 
 ---
 
+## v66 — no false "Arm failed" when the panel arms a moment late
+
+- **Fixed: "Arm failed" (twice in History) followed by "ARMED Stay" in the same
+  minute.** The driver's countdown runs the configured exit time from the
+  panel's ACK, then asks the panel what it did. The panel finishes arming a
+  moment after that, so the first answer was still "disarmed" and the driver
+  declared the arm failed just before it went through.
+  - A "disarmed" at the end of the countdown is now followed by up to three
+    more questions, 5 seconds apart, with the countdown held at 0. An arm
+    reported meanwhile settles it. Only a partition still disarmed after
+    that (about 15 seconds) is reported as a failed arm, once.
+- v65 was a build that was never released (variable order); this version
+  keeps the v62-v64 variable numbering.
+- Why History showed two "Arm failed" lines for one failure is not known: the
+  driver sends one.
+
+---
+
 ## v64 — arm failures name the zone in alarm, and say why
 
 - **Fixed: the status line said only "Arm failed".** The driver named open

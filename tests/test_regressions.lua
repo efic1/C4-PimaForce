@@ -2806,6 +2806,11 @@ test('an arm that ends disarmed after the exit delay also reports Arm Failed (v6
   calls.FireEvent = {}
   EndExitDelay(1)
   answerSyncQueries(h, 2)
+  -- v66: the panel gets a few more questions before failure is declared.
+  for _ = 1, EXIT_CONFIRM_ATTEMPTS do
+    OnTimerExpired(PartitionStatusFor(1).exit.timerId)
+    answerSyncQueries(h, 2)
+  end
   local failed = 0
   for _, e in ipairs(calls.FireEvent) do if e == 'Arm Failed' then failed = failed + 1 end end
   assert(failed == 1, 'Arm Failed after the exit delay: ' .. table.concat(calls.FireEvent, ' | '))
@@ -2900,6 +2905,49 @@ test('driver variables keep their declaration order, so programming ids never sh
   assert(table.concat(got, ',') == table.concat(expected, ','),
     'variable order changed:\n  got      ' .. table.concat(got, ',') ..
     '\n  expected ' .. table.concat(expected, ','))
+end)
+
+local function ackedStayArm()
+  freshDriver()
+  local h = connectPanel()
+  ExitTimeSec = 60
+  SetPartitionState(1, 'Disarmed')
+  calls.SendToProxy = {}
+  calls.FireEvent = {}
+  ArmPartition(1, 'stay')
+  local op
+  for _, s in ipairs(calls.ServerSend) do
+    local f = JSON.decode(s[2]); if f and f.frame_type == 'OPERATION' then op = f end
+  end
+  OnServerDataIn(h, string.format('{"frame_type":"ACK","account":"1234","counter":%d}', op.counter), '10.0.0.50', 5555)
+  assert(PartitionStatusFor(1).exit, 'precondition: exit delay running')
+  return h
+end
+
+test('a panel that arms just after our countdown is not reported as a failed arm (v66)', function()
+  local h = ackedStayArm()
+  OnTimerExpired(PartitionStatusFor(1).exit.timerId)
+  answerSyncQueries(h, 2)                       -- still disarmed at our 0
+  assert(#proxyCalls(5002, 'ARM_FAILED') == 0, 'declared failed at the first "disarmed"')
+  assert(PartitionStatusFor(1).exit, 'the countdown is held at 0 while the panel is asked again')
+  OnTimerExpired(PartitionStatusFor(1).exit.timerId)
+  answerSyncQueries(h, 4)                       -- the panel has armed Stay (Home1)
+  assert(#proxyCalls(5002, 'ARM_FAILED') == 0, 'an arm that completed was reported as failed')
+  assert(tostring(PartitionStatusFor(1).base):find('^Armed'), 'state: ' .. tostring(PartitionStatusFor(1).base))
+  assert(not PartitionStatusFor(1).exit, 'countdown cleared')
+end)
+
+test('an arm still disarmed after the extra questions is reported failed, once (v66)', function()
+  local h = ackedStayArm()
+  OnTimerExpired(PartitionStatusFor(1).exit.timerId)
+  answerSyncQueries(h, 2)
+  for _ = 1, EXIT_CONFIRM_ATTEMPTS do
+    OnTimerExpired(PartitionStatusFor(1).exit.timerId)
+    answerSyncQueries(h, 2)
+  end
+  assert(#proxyCalls(5002, 'ARM_FAILED') == 1, 'ARM_FAILED count ' .. #proxyCalls(5002, 'ARM_FAILED'))
+  assert(not PartitionStatusFor(1).exit, 'countdown cleared')
+  assert(PartitionStatusFor(1).base == 'Disarmed')
 end)
 
 test('a successful sync records the raw system key it acted on', function()
@@ -6196,7 +6244,14 @@ test('a countdown that ends with the panel still disarmed reports the failure', 
   PostOperationGuardUntil = 0
   OnTimerExpired(e.timerId)
   calls.SendToProxy = {}
-  local logs = withCapturedLogs(function() answerSyncQueries(h, 97) end)   -- 97: confirmed disarmed fixture
+  local logs = withCapturedLogs(function()
+    answerSyncQueries(h, 97)   -- 97: confirmed disarmed fixture
+    -- v66: asked again EXIT_CONFIRM_ATTEMPTS times before failure is declared.
+    for _ = 1, EXIT_CONFIRM_ATTEMPTS do
+      OnTimerExpired(PartitionStatusFor(1).exit.timerId)
+      answerSyncQueries(h, 97)
+    end
+  end)
   assert(table.concat(logs, '\n'):find('did not complete', 1, true),
     'the log must say arming did not complete')
   local failed = false
